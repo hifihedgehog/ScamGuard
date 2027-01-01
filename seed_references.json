@@ -65,6 +65,38 @@
       "label": "Casino scam 4-image post, set B, image 4 (3 copies caught by a trap channel, 2026-08-03 to 2026-08-08)",
       "added_by": "seed: real spam files",
       "added_at": "2026-10-22T21:29:30+00:00"
+    },
+    {
+      "hash": "c3aaa02fd541c751da5c1e540a9ebe88207f7dc8812f65eb007fdf7342576a54",
+      "kind": "full",
+      "aspect": null,
+      "label": "Casino scam 4-image post, set C, image 1 (edited into messages behind a blank frame, 2027-01-01)",
+      "added_by": "seed: real spam files",
+      "added_at": "2027-01-01T16:45:00+00:00"
+    },
+    {
+      "hash": "b5ff4a570800e680b5a94ad5252a3ce75b7f063c95a26a676ad5b5aa62cc3b49",
+      "kind": "full",
+      "aspect": null,
+      "label": "Casino scam 4-image post, set C, image 2 (edited into messages behind a blank frame, 2027-01-01)",
+      "added_by": "seed: real spam files",
+      "added_at": "2027-01-01T16:45:00+00:00"
+    },
+    {
+      "hash": "95964e6d4f2db492cec84b2db696b496496966f2349649695a8936d6296559e9",
+      "kind": "full",
+      "aspect": null,
+      "label": "Casino scam 4-image post, set C, image 3 (edited into messages behind a blank frame, 2027-01-01)",
+      "added_by": "seed: real spam files",
+      "added_at": "2027-01-01T16:45:00+00:00"
+    },
+    {
+      "hash": "c500baad36ebc915ca26a64931b78ff29d5dc6a231cdce729da98165fa8ac621",
+      "kind": "full",
+      "aspect": null,
+      "label": "Casino scam 4-image post, set C, image 4 (edited into messages behind a blank frame, 2027-01-01)",
+      "added_by": "seed: real spam files",
+      "added_at": "2027-01-01T16:45:00+00:00"
     }
   ]
 }

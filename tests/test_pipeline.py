@@ -1,6 +1,7 @@
 """Whole-path tests: a message arrives -> rules run -> images fetched and fingerprinted -> action.
 Only Discord's network calls are faked. Run:  python3.13 -m unittest discover -s tests -v
 """
+import asyncio
 import io
 import sys
 import tempfile
@@ -20,7 +21,7 @@ import ScamGuard as bot  # noqa: E402
 import rules  # noqa: E402
 import scanner  # noqa: E402
 from test_bot import Role, attachment, make_guild  # noqa: E402
-from test_scanner import scene  # noqa: E402
+from test_scanner import cloak, scene  # noqa: E402
 
 ASPECT = 273 / 173
 TRAP, EXEMPT = 66, 55
@@ -337,6 +338,207 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         m.timeout.assert_not_awaited()
         self.assertEqual(len(b.blasts.posts[(999, 50)]), 1)
 
+    # ------------------------------------------- the attack of 2027-01-01
+    def edited(self, author, before, *attachments, content=""):
+        """The update Discord sends when a message is edited: same message, new contents."""
+        after = self.message(author, content=content, channel_id=before.channel.id, mid=before.id)
+        after.channel, after.attachments, after.edited_at = before.channel, list(attachments), datetime.now(timezone.utc)
+        return after
+
+    async def update(self, b, before, after, image):
+        b.fetch = mock.AsyncMock(return_value=image)
+        with mock.patch.object(bot.discord, "Member", FakeMember):
+            await b.on_raw_message_edit(SimpleNamespace(message=after, cached_message=before))
+
+    async def test_hello_then_a_known_scam_edited_in_behind_a_blank_frame(self):
+        b = self.make()
+        m = self.member()
+        hello = self.message(m, content="hello", mid=1)
+        await self.send(b, hello)
+        b.report.assert_not_awaited()
+        after = self.edited(m, hello, *(attachment(id=i, flags=32) for i in range(11, 15)))
+        await self.update(b, hello, after, cloak(Image.open(io.BytesIO(self.scam))))
+        after.delete.assert_awaited_once()
+        m.ban.assert_awaited_once()  # removed in the first channel, before a second one gets the pictures
+        text = self.report_text(b)
+        self.assertIn("known scam image", text)
+        self.assertIn("behind a cover shown for 0.02 seconds", text)
+
+    async def test_hello_then_a_new_scam_edited_in(self):
+        b = self.make()
+        m = self.member()
+        hello = self.message(m, content="hello", mid=1)
+        await self.send(b, hello)
+        after = self.edited(m, hello, attachment(id=11), attachment(id=12))
+        await self.update(b, hello, after, self.innocent)  # a picture nobody has marked yet
+        after.delete.assert_awaited_once()
+        m.timeout.assert_awaited_once()
+        m.ban.assert_not_awaited()
+        text = self.report_text(b)
+        self.assertIn("hidden picture", text)
+        self.assertIn("2 file(s) added by editing the post", text)
+        self.assertEqual(b.state.totals, {"hidden": 1})
+
+    async def test_files_added_by_an_edit_are_acted_on_when_the_download_hangs(self):
+        b = self.make()
+        m = self.member()
+        hello = self.message(m, content="hello", mid=1)
+
+        async def hang(*args):
+            await asyncio.sleep(60)
+        b.scan_sources = hang
+        with mock.patch.object(bot, "ADDED_SCAN_TIMEOUT", 0.05):
+            await self.update(b, hello, self.edited(m, hello, attachment(id=11)), None)
+        m.timeout.assert_awaited_once()
+
+    async def test_the_opening_message_of_a_forum_post_may_gain_files(self):
+        b = self.make()
+        m = self.member()
+        opener = self.message(m, content="help, my print failed", channel_id=777, mid=777)  # shares the thread's ID
+        opener.channel.parent_id = 7
+        after = self.edited(m, opener, attachment(id=11), content="help, my print failed")
+        await self.update(b, opener, after, self.innocent)
+        after.delete.assert_not_awaited()
+        b.report.assert_not_awaited()
+        b = self.make()
+        await self.update(b, opener, after, self.scam)  # a known scam is still a known scam there
+        after.delete.assert_awaited_once()
+
+    async def test_an_edit_without_a_member_record_is_still_checked(self):
+        b = self.make()
+        m = self.member()
+        user = SimpleNamespace(id=50, bot=False)  # a plain user, as when Discord leaves the record out
+        self.guild.get_member = lambda uid: m if uid == 50 else None
+        hello = self.message(user, content="hello", mid=1)
+        for before in (None, hello):
+            after = self.edited(user, hello, attachment(id=11))
+            await self.update(b, before, after, self.scam)
+            after.delete.assert_awaited_once()
+        m.ban.assert_awaited_once()
+
+    async def test_a_forum_openers_slow_download_is_waited_for(self):
+        b = self.make()
+        m = self.member()
+        opener = self.message(m, content="help", channel_id=777, mid=777)
+
+        async def slow(*args):
+            await asyncio.sleep(0.1)
+            return self.scam
+        with mock.patch.object(bot, "ADDED_SCAN_TIMEOUT", 0.01), mock.patch.object(bot.discord, "Member", FakeMember):
+            b.fetch = slow
+            await b.on_raw_message_edit(SimpleNamespace(message=self.edited(m, opener, attachment(id=11)), cached_message=opener))
+        m.ban.assert_awaited_once()
+
+    async def test_a_cover_frame_is_caught_without_an_edit(self):
+        b = self.make()
+        m = self.member()
+        msg = self.message(m, image=True)
+        await self.send(b, msg, cloak(scene(79, (960, 1280))))
+        msg.delete.assert_awaited_once()
+        m.timeout.assert_awaited_once()
+        self.assertIn("opens on a cover shown for 0.02 seconds", self.report_text(b))
+
+    async def test_staff_who_hide_a_picture_are_reported_not_punished(self):
+        b = self.make()
+        m = self.member(perms=discord.Permissions(manage_messages=True))
+        hello = self.message(m, content="hello", mid=1)
+        after = self.edited(m, hello, attachment(id=11))
+        await self.update(b, hello, after, self.innocent)
+        after.delete.assert_awaited_once()
+        m.timeout.assert_not_awaited()
+        self.assertIn("compromised", self.report_text(b))
+
+    async def test_pictures_in_eight_channels_five_seconds_apart_stop_at_the_third(self):
+        b = self.make()
+        m = self.member()
+        at, sent = 1_800_000_000.0, []
+        for i, gap in enumerate((0, 6.1, 7.2, 4.8, 5.7, 5.3, 5.3, 5.4)):
+            at += gap
+            msg = self.message(m, image=True, channel_id=100 + i, mid=bot.snowflake_at(at))
+            await self.send(b, msg, self.innocent)
+            sent.append(msg)
+        m.timeout.assert_awaited_once()
+        self.assertIn("the same post in 3 channels within 13 seconds", self.report_text(b))
+        self.assertTrue(all(msg.delete.await_count for msg in sent[2:]))  # the third, and every one after it
+
+    async def test_links_that_share_a_sites_thumbnail_are_not_a_repeat(self):
+        b = self.make()
+        m = self.member()
+        thumb = {"url": "https://wiki.example/logo.png", "width": 800, "height": 600,
+                 "proxy_url": "https://images-ext-1.discordapp.net/external/sig/https/wiki.example/logo.png"}
+        for i, page in enumerate(("nozzle-clog", "bed-adhesion", "filament-jam")):  # a helper answering three people
+            msg = self.message(m, content=f"this covers it: https://wiki.example/{page}", channel_id=100 + i,
+                               mid=bot.snowflake_at(1_800_000_000 + 30 * i))
+            await self.send(b, msg)
+            after = self.edited(m, msg, content=msg.content)
+            after.edited_at, after.embeds = None, [discord.Embed.from_dict({"type": "article", "thumbnail": thumb})]
+            await self.update(b, msg, after, cloak(Image.open(io.BytesIO(self.innocent))))
+        self.assertEqual(b.fetch.await_count, 1)  # the preview was read
+        m.timeout.assert_not_awaited()
+        b.report.assert_not_awaited()
+        await self.update(b, msg, after, self.scam)  # and a known scam in one is still caught
+        m.ban.assert_awaited_once()
+
+    async def test_an_account_just_removed_cant_edit_a_scam_into_an_older_post(self):
+        b = self.make()
+        m = self.member()
+        first, second = self.message(m, content="hello", mid=1), self.message(m, content="hello", channel_id=11, mid=2)
+        await self.update(b, first, self.edited(m, first, attachment(id=11)), self.innocent)
+        after = self.edited(m, second, attachment(id=12))
+        await self.update(b, second, after, self.innocent)
+        after.delete.assert_awaited_once()
+        self.assertEqual(b.report.await_count, 1)
+
+    async def test_blocking_a_hidden_picture_stops_its_next_copy(self):
+        b = self.make()
+        new = cloak(scene(80, (960, 1280)))
+        msg = self.message(self.member(), image=True, mid=5)
+        msg.jump_url = "https://discord.com/channels/999/10/5"
+        b.fetch = mock.AsyncMock(return_value=new)
+        reply, added = await bot.learn_from(SimpleNamespace(client=b, guild=self.guild, user=self.member(uid=60)), msg)
+        self.assertTrue(added)
+        self.assertIn("Added 1 fingerprint(s)", reply)
+        m = self.member(uid=70)
+        await self.send(b, self.message(m, image=True, mid=6), jpeg(scene(80, (960, 1280))))  # the same scam as a plain photo
+        m.ban.assert_awaited_once()
+
+    async def test_a_signed_address_is_sent_exactly_as_discord_wrote_it(self):
+        b = self.make()
+        asked = []
+
+        class Answer:
+            status, content_length = 200, 4
+            content = SimpleNamespace(iter_chunked=lambda n: self.chunks())
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+        b.web = SimpleNamespace(get=lambda url, **kw: asked.append(url) or Answer())
+        url = ("https://images-ext-1.discordapp.net/external/sig/%3Fx-oss-process%3Dimage%2Fresize%2Cw_1200"
+               "/https/a.example/p%2C1.png?format=webp&width=10")
+        self.assertEqual(await bot.ScamGuard.fetch(b, url), b"data")
+        self.assertEqual(str(asked[0]), url)  # %3D turned into = would break the signature
+        with self.assertRaises(bot.DownloadError):
+            await bot.ScamGuard.fetch(b, "https://cdn.discordapp.com.evil.example/a.png")
+
+    async def chunks(self):
+        yield b"data"
+
+    async def test_catch_up_judges_a_post_like_a_live_one(self):
+        b = self.make()
+        m = self.member()
+        self.guild.get_member = lambda uid: m if uid == 50 else None
+        msg = self.message(m, channel_id=10, mid=bot.snowflake_at(1_800_000_000))
+        msg.attachments = [attachment(id=bot.snowflake_at(1_800_000_060))]  # edited in while ScamGuard was down
+        b.search_messages = mock.AsyncMock(return_value=[{"id": "7", "channel_id": "10"}])
+        b.fetch = mock.AsyncMock(return_value=self.innocent)
+        with mock.patch.object(b._connection, "create_message", lambda *, channel, data: msg):
+            self.assertEqual(await b.catch_up_images(self.guild, time.time() - 120), (1, 1))
+        m.timeout.assert_awaited_once()
+        self.assertIn("hidden picture", self.report_text(b))
+
     async def test_pins_and_link_previews_are_not_edits(self):
         b = self.make()
         b.inspect = mock.AsyncMock()
@@ -555,7 +757,7 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         b.catch_up_images = mock.AsyncMock(return_value=(4, 0))
         with self.assertLogs("scamguard", level="INFO") as logs:
             await b.catch_up(self.guild, time.time() - 120)
-        self.assertIn("1 trap post(s), 4 image post(s) checked, 0 known scam(s)", "\n".join(logs.output))
+        self.assertIn("1 trap post(s), 4 image post(s) checked, 0 caught", "\n".join(logs.output))
         msg.delete.assert_awaited_once()
         self.assertEqual(self.guild.ban.await_args.args[0].id, 50)
         self.guild.unban.assert_awaited_once()  # softban: purged, free to rejoin

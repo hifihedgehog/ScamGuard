@@ -23,6 +23,18 @@ Prefer "full" references. On 2026-10-22, four crop references cut from a
 screenshot of the MrBeast casino post missed all 84 real copies of that post
 (closest distance 106), while full hashes of the real files matched every copy
 within 14.
+
+What a file shows
+-----------------
+One file can show several pictures. On 2027-01-01 the casino scam came back as
+animated WebP files: a blank frame for 20 ms, then the scam for a minute. Reading
+only the first frame saw four blank images. So every frame is read, frames that
+look alike are merged, and each distinct picture is fingerprinted. That is how
+Meta's vPDQ matches video: prune near-duplicates, set blank frames aside, and
+compare what is left as a set, in any order.
+
+A see-through picture is also drawn over Discord's dark and light chat
+backgrounds, because its stored colors aren't what members see.
 """
 from __future__ import annotations
 
@@ -36,9 +48,11 @@ import tempfile
 from dataclasses import dataclass
 from operator import mul
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable, TypeVar
 
-from PIL import Image, ImageStat
+from PIL import Image, ImageChops, ImageStat
+
+T = TypeVar("T")
 
 # --------------------------------------------------------------- decoding
 ALLOWED_FORMATS = ("PNG", "JPEG", "WEBP", "GIF")  # everything else is refused
@@ -53,26 +67,36 @@ class ImageRejected(ValueError):
     """Raised for anything that is not a sane, decodable image."""
 
 
-def load_image(data: bytes) -> Image.Image:
-    """Decode untrusted bytes into a small grayscale working copy.
+def _decode(data: bytes, use: Callable[[Image.Image], T]) -> T:
+    """Open untrusted bytes, check them, and hand the image to `use`.
 
-    Only PNG/JPEG/WEBP/GIF decoders are reachable (no TIFF, PSD, EPS...),
-    dimensions are checked before any pixel data is decoded, and only the
-    first frame of an animation is used.
+    Only PNG/JPEG/WEBP/GIF decoders are reachable (no TIFF, PSD, EPS...), and
+    dimensions are checked before any pixel data is decoded.
     """
     try:
         with Image.open(io.BytesIO(data), formats=ALLOWED_FORMATS) as im:
             w, h = im.size
             if min(w, h) < MIN_SIDE or w * h > MAX_PIXELS:
                 raise ImageRejected(f"refusing {w}x{h} image")
-            im.draft("L", (WORK_SIZE, WORK_SIZE))  # JPEG: decode at reduced scale
-            gray = im.convert("L")
+            return use(im)
     except ImageRejected:
         raise
     except Exception as exc:  # malformed input can raise almost anything
         raise ImageRejected(f"undecodable image ({type(exc).__name__})") from None
-    gray.thumbnail((WORK_SIZE, WORK_SIZE), Image.Resampling.LANCZOS)
+
+
+def _gray(im: Image.Image, side: int) -> Image.Image:
+    gray = im.convert("L")
+    gray.thumbnail((side, side), Image.Resampling.LANCZOS)
     return gray
+
+
+def load_image(data: bytes) -> Image.Image:
+    """The first frame as a small grayscale working copy. read_image() sees the whole file."""
+    def first(im: Image.Image) -> Image.Image:
+        im.draft("L", (WORK_SIZE, WORK_SIZE))  # JPEG: decode at reduced scale
+        return _gray(im, WORK_SIZE)
+    return _decode(data, first)
 
 
 # ---------------------------------------------------------------- hashing
@@ -141,6 +165,155 @@ def fingerprint(img: Image.Image, aspects: Iterable[float] = ()) -> Fingerprint:
         full=phash(img),
         crops={a: phash(center_crop(img, a)) for a in aspects},
     )
+
+
+# ----------------------------------------------------- what a file shows
+SAME_IMAGE_BITS = 16           # two pictures this close are the same one (copies measured 0-14 apart)
+ANIMATED = ("GIF", "WEBP", "PNG")  # a second picture in a JPEG is a depth or gain map nobody is shown
+FRAME_SIDE = 128               # frames are kept at this size: a fingerprint samples 64x64
+MAX_FRAMES = 1500              # frames read from one animation
+MAX_FRAME_PIXELS = 100_000_000 # and pixels decoded for them
+MAX_HASHED = 300               # frames fingerprinted, about 2 ms each
+MAX_PICTURES = 24              # distinct pictures kept per file, longest on screen first
+CHAT_BACKGROUNDS = (51, 255)   # Discord's dark and light chat backgrounds, as gray levels
+HOLD_SECONDS = 60.0            # credited to the last frame of an animation that plays once and stops there
+COVER_SECONDS = 1.0            # a cover is on screen this long at most
+COVER_SHARE = 0.8              # and the picture behind it at least this share of the time
+COVER_PICTURES = 3             # in a file with this few pictures. Members' own animations measured:
+                               # longest picture 32% of the time, and none opened on a cover
+
+
+@dataclass
+class Picture:
+    """One distinct picture a file shows."""
+    fp: Fingerprint
+    informative: bool
+    shown: float = 0.0  # seconds on screen, 0 for a still image
+
+
+@dataclass
+class Reading:
+    """Everything a file shows, longest on screen first."""
+    pictures: list[Picture]
+    cover: float | None = None  # seconds a cover hides the real picture, when the file is built that way
+
+    def worth_learning(self) -> list[Picture]:
+        """What to store when a moderator marks the file as a scam: each picture on screen at least
+        a fifth as long as the longest one, never a blank frame."""
+        clear = [p for p in self.pictures if p.informative]
+        longest = max((p.shown for p in clear), default=0.0)
+        return [p for p in clear if p.shown >= longest / 5][:4]
+
+
+@dataclass
+class _Scene:
+    """Frames that look alike."""
+    views: list[Image.Image]
+    thumbs: list[Image.Image]
+    shown: float
+    longest: float  # the longest single frame, whose views are kept
+
+
+def read_image(data: bytes, aspects: Iterable[float] = ()) -> Reading:
+    """Decode untrusted bytes and fingerprint every distinct picture a viewer would see."""
+    aspects = tuple(aspects)
+
+    def read(im: Image.Image) -> Reading:
+        frames = 1
+        if im.format in ANIMATED:
+            try:
+                frames = getattr(im, "n_frames", 1)
+            except Exception:  # a broken tail, which viewers play up to: read what comes before it
+                frames = MAX_FRAMES
+        if frames > 1:
+            return _read_animation(im, frames, aspects)
+        im.draft("L", (WORK_SIZE, WORK_SIZE))  # JPEG: decode at reduced scale
+        return Reading(_pictures(_views(im, WORK_SIZE), 0.0, aspects))
+    return _decode(data, read)
+
+
+def _views(im: Image.Image, side: int) -> list[Image.Image]:
+    """The grayscale pictures a frame can look like. An opaque frame has one. A see-through frame
+    adds itself drawn over each chat background."""
+    views = [_gray(im, side)]
+    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+        try:
+            rgba = im.convert("RGBA")
+            if rgba.getchannel("A").getextrema()[0] < 250:
+                rgba.thumbnail((side, side), Image.Resampling.LANCZOS)
+                gray, alpha = rgba.convert("L"), rgba.getchannel("A")
+                views += [Image.composite(gray, Image.new("L", gray.size, level), alpha) for level in CHAT_BACKGROUNDS]
+        except Exception:  # odd transparency data must not get the whole file skipped
+            pass
+    return views
+
+
+def _pictures(views: list[Image.Image], shown: float, aspects: tuple[float, ...]) -> list[Picture]:
+    out: list[Picture] = []
+    for img in views:
+        new = Picture(fingerprint(img, aspects), is_informative(img), shown)
+        if not any(_same_picture(new, p) for p in out):
+            out.append(new)
+    return out
+
+
+def _same_picture(a: Picture, b: Picture) -> bool:
+    if not (a.informative and b.informative):
+        return a.informative == b.informative  # blank frames are all alike: their hashes are noise
+    return distance(a.fp.full, b.fp.full) <= SAME_IMAGE_BITS
+
+
+def _alike(a: list[Image.Image], b: list[Image.Image]) -> bool:
+    """Two frames with no visible change between them. Quick, so most frames are never hashed."""
+    return len(a) == len(b) and all(ImageStat.Stat(ImageChops.difference(x, y)).mean[0] <= 1.5 for x, y in zip(a, b))
+
+
+def _read_animation(im: Image.Image, frames: int, aspects: tuple[float, ...]) -> Reading:
+    budget = min(frames, MAX_FRAMES, max(2, MAX_FRAME_PIXELS // (im.width * im.height)))
+    runs: list[_Scene] = []  # frames in a row that look alike
+    for i in range(budget):
+        try:
+            im.seek(i)
+            views = _views(im, FRAME_SIDE)
+        except Exception:  # fewer frames than the header claims, or a broken one: use what came before
+            if not runs:
+                raise
+            break
+        ms = im.info.get("duration") or 0
+        shown = ms / 1000 if ms > 10 else 0.1  # browsers show a frame this short for 100 ms
+        thumbs = [v.resize((32, 32), Image.Resampling.BOX) for v in views]
+        if runs and _alike(runs[-1].thumbs, thumbs):  # compared with the run's first frame, so a slow fade splits
+            runs[-1].shown += shown
+            if shown > runs[-1].longest:
+                runs[-1].views, runs[-1].longest = views, shown
+        else:
+            runs.append(_Scene(views, thumbs, shown, shown))
+    else:
+        if budget == frames and im.info.get("loop") != 0:  # no endless loop: it stops on its last frame
+            runs[-1].shown += HOLD_SECONDS
+    if len(runs) > MAX_HASHED:  # the longest on screen, plus an even spread of the rest
+        half = MAX_HASHED // 2
+        keep = {id(r) for r in (*sorted(runs, key=lambda r: -r.shown)[:half], *runs[::math.ceil(len(runs) / half)])}
+        runs = [r for r in runs if id(r) in keep]
+
+    scenes: list[list[Picture]] = []  # the distinct pictures, in the order they first appear
+    for run in runs:
+        pics = _pictures(run.views, run.shown, aspects)
+        for scene in scenes:
+            if _same_picture(scene[0], pics[0]) and len(scene) == len(pics):
+                for p in scene:
+                    p.shown += run.shown
+                break
+        else:
+            scenes.append(pics)
+
+    main, total = max(scenes, key=lambda s: s[0].shown), sum(s[0].shown for s in scenes)
+    opening, cover = scenes[0], None
+    if (len(scenes) <= COVER_PICTURES and main is not opening and any(p.informative for p in main)
+            and opening[0].shown <= COVER_SECONDS and main[0].shown >= COVER_SHARE * total):
+        cover = opening[0].shown
+    scenes.sort(key=lambda s: -s[0].shown)
+    return Reading([p for scene in scenes for p in scene][:MAX_PICTURES], cover)
 
 
 # ------------------------------------------------------------ references
@@ -300,6 +473,11 @@ class ReferenceStore:
     def match(self, fp: Fingerprint, threshold: int) -> tuple[Reference, int] | None:
         best = self.nearest(fp)
         return best if best is not None and best[1] <= threshold else None
+
+    def nearest_in(self, reading: Reading) -> tuple[Reference, int] | None:
+        """The closest reference to anything the file shows."""
+        found = [hit for hit in (self.nearest(p.fp) for p in reading.pictures) if hit]
+        return min(found, key=lambda hit: hit[1], default=None)
 
     # -- changes
     def add(self, ref: Reference) -> bool:

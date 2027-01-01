@@ -1,9 +1,10 @@
 """ScamGuard: removes scam posts, and the accounts posting them, from a Discord server.
 
-Three rules, checked in this order on every message:
+Four rules, checked in this order on every message and every edit:
   trap   any post by a non-staff member in a trap channel, or in a thread under one
-  image  an image whose fingerprint matches a known scam image
-  blast  the same post in several channels within seconds, the mark of a hijacked account
+  image  a picture whose fingerprint matches a known scam image, in any frame of the file
+  hidden a picture disguised to get past scanners: added by an edit, or behind a cover frame
+  blast  the same post, or any files, in several channels at a speed only a script keeps
 
 Only the bot token comes from .env. Everything else is set in Discord with the
 /scamguard commands and saved in data/settings.json. What has to survive a
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import os
 import re
@@ -30,11 +32,12 @@ import aiohttp
 import discord
 from discord import app_commands
 from dotenv import load_dotenv
+from yarl import URL
 
 import rules
 import scanner
 
-__version__ = "2.1.1"
+__version__ = "2.2.0"
 log = logging.getLogger("scamguard")
 HERE = Path(__file__).resolve().parent
 SEED_FILE = HERE / "seed_references.json"
@@ -42,10 +45,14 @@ SEED_FILE = HERE / "seed_references.json"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 STAFF_PERMS = ("administrator", "manage_guild", "manage_messages",
                "moderate_members", "kick_members", "ban_members")
-MAX_IMAGES_PER_MESSAGE = 10
+MAX_IMAGES_PER_MESSAGE = 20  # ten files and ten link previews
 MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024
 SCAN_TIMEOUT = 30        # seconds per image (download + fingerprint)
 SCAN_CONCURRENCY = 4     # images processed at once, so a flood can't exhaust memory/CPU
+ANIMATION_SIDE = 256     # an animation is fetched at this size, which fingerprints as well as a large one
+ADDED_SCAN_TIMEOUT = 10  # files added by an edit are proof by themselves: don't wait longer to match them
+LATE_FILE = 10.0         # seconds after its message that a file must have arrived by an edit. Members'
+                         # own uploads measured 5.2 at most, over 11,242 files
 REPEAT_WINDOW = 600      # act on the same member at most once per 10 minutes
 EDIT_FRESH = 300         # an edit stamped this recently is the author changing the text now
 CONDEMN_SECONDS = 120    # after a removal, delete anything else the account posts for 2 minutes
@@ -56,15 +63,14 @@ FORWARD_TIMEOUT = 5.0
 BANNER_INTERVAL = 10.0   # edit trap banners at most this often
 CATCHUP_WINDOW = 24 * 3600
 CATCHUP_MAX = 500        # trap posts read back per channel, and image posts checked, after downtime
-# Discord's media proxy answers 401 for some new link previews for a while (one on 2026-10-23 still
-# did 15 seconds in, and served fine later), so a failed preview gets tried again on this backoff.
-PREVIEW_RETRIES = (3.0, 12.0, 30.0, 60.0, 120.0)
+PREVIEW_RETRIES = (3.0, 30.0)  # pauses before a link preview that failed to download is tried again
 HEALTH_MINUTES = 60      # the setup check runs again this often and reports what changed
 MEDIA_HOSTS = frozenset({"cdn.discordapp.com", "media.discordapp.net"})
 EXTERNAL_PROXY = re.compile(r"images-ext-\d+\.discordapp\.net")
 ACTIONABLE = frozenset({discord.MessageType.default, discord.MessageType.reply,
                         discord.MessageType.chat_input_command, discord.MessageType.context_menu_command})
-RULE_NAMES = {"trap": "trap channel", "image": "known scam image", "blast": "same post across channels"}
+RULE_NAMES = {"trap": "trap channel", "image": "known scam image", "hidden": "hidden picture",
+              "blast": "same post across channels"}
 PERM_FOR_ACTION = {"delete": "manage_messages", "timeout": "moderate_members", "kick": "kick_members",
                    "softban": "ban_members", "ban": "ban_members"}
 BANNER_COLOR = 0xF5A623
@@ -93,6 +99,35 @@ def text_edited(before, after) -> bool:
     if stamp is None or time.time() - stamp.timestamp() > EDIT_FRESH:
         return False
     return before is None or rules.normalize_text(before.content) != rules.normalize_text(after.content)
+
+
+def added_files(before, after) -> list:
+    """Files an update put into a message that was already sent. Without the old version, a file
+    uploaded well after the message gives it away: an attachment's ID holds its upload time."""
+    if before is not None:
+        had = {a.id for a in before.attachments}
+        return [a for a in after.attachments if a.id not in had]
+    sent = snowflake_time(after.id)
+    return [a for a in after.attachments if snowflake_time(a.id) - sent > LATE_FILE]
+
+
+def opens_thread(message) -> bool:
+    """A forum post's opening message shares its ID with the thread. It's the one message whose files
+    Discord's apps let people add to later."""
+    return message.id == message.channel.id
+
+
+def file_keys(attachments) -> tuple[tuple[int, int, int], ...]:
+    """Each file's size in bytes, width and height: the same file posted twice has the same three."""
+    return tuple((a.size, a.width or 0, a.height or 0) for a in attachments)
+
+
+def duration(seconds: float) -> str:
+    for size, unit in ((3600, "hour"), (60, "minute")):
+        if seconds >= size and seconds % size == 0:
+            n = int(seconds // size)
+            return f"{n} {unit}{'s' if n != 1 else ''}"
+    return f"{seconds:g} seconds"
 
 
 def who(user) -> str:
@@ -144,22 +179,32 @@ def is_discord_media(url: str | None) -> bool:
             and (host in MEDIA_HOSTS or EXTERNAL_PROXY.fullmatch(host) is not None))
 
 
-def rendition_url(proxy_url: str | None, width: int | None, height: int | None) -> str | None:
+def rendition_url(proxy_url: str | None, width: int | None, height: int | None,
+                  side: int = scanner.WORK_SIZE, animated: bool = True) -> str | None:
     """URL of a downscaled copy re-encoded by Discord's media proxy.
 
     Fetching this instead of the original means less bandwidth (a median of
     53 KB against 1.1 MB on the real scam posts), and the bot decodes bytes
-    Discord produced rather than the uploader's.
+    Discord produced rather than the uploader's. Without animated=true the
+    proxy answers with the first frame alone, which can be a blank cover. A
+    still image comes back the same either way.
     """
     if not (width and height) or not is_discord_media(proxy_url):
         return None
-    scale = min(1.0, scanner.WORK_SIZE / max(width, height))
+    scale = min(1.0, side / max(width, height))
     w, h = max(1, round(width * scale)), max(1, round(height * scale))
     parts = urlsplit(proxy_url)
     query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-             if k not in ("format", "width", "height", "quality")]
+             if k not in ("format", "width", "height", "quality", "animated")]
     query += [("format", "webp"), ("width", str(w)), ("height", str(h))]
+    if animated:
+        query.append(("animated", "true"))
     return urlunsplit(parts._replace(query=urlencode(query)))
+
+
+def copy_side(media) -> int:
+    """How large a copy to ask for: small for a file Discord marks as animated, which has many frames."""
+    return ANIMATION_SIDE if getattr(getattr(media, "flags", None), "animated", False) else scanner.WORK_SIZE
 
 
 @dataclass(frozen=True)
@@ -167,18 +212,24 @@ class ImageSource:
     name: str
     urls: tuple[str, ...]            # tried in order, all Discord-hosted
     retries: tuple[float, ...] = ()  # pause before each new try when a download fails
+    key: str = ""                    # the same picture keeps its key when a message is edited
+    posted: bool = True              # False for a link's preview. The site picks that, not the poster, and many
+                                     # sites use one picture for every page, so it never counts as a repeat.
 
 
 def attachment_source(att: discord.Attachment) -> ImageSource | None:
     ctype = (att.content_type or "").lower()
-    if ctype.startswith(("video/", "audio/")):
+    if ctype.startswith("audio/"):
         return None
+    if ctype.startswith("video/"):  # its poster frame, drawn by Discord's proxy. The video is never fetched.
+        poster = rendition_url(att.proxy_url, att.width, att.height, animated=False)
+        return ImageSource(f"{att.filename} (video)", (poster,), key=str(att.id)) if poster else None
     if not (ctype.startswith("image/") or att.filename.lower().endswith(IMAGE_EXTS) or att.width):
         return None
-    urls = [u for u in (rendition_url(att.proxy_url, att.width, att.height),) if u]
+    urls = [u for u in (rendition_url(att.proxy_url, att.width, att.height, copy_side(att)),) if u]
     if att.size <= MAX_DOWNLOAD_BYTES and is_discord_media(att.url):
         urls.append(att.url)  # fallback: the original file
-    return ImageSource(att.filename, tuple(urls)) if urls else None
+    return ImageSource(att.filename, tuple(urls), key=str(att.id)) if urls else None
 
 
 def embed_sources(embeds: list[discord.Embed]) -> list[ImageSource]:
@@ -188,24 +239,28 @@ def embed_sources(embeds: list[discord.Embed]) -> list[ImageSource]:
             url = getattr(media, "proxy_url", None)
             if url and url not in seen and is_discord_media(url):
                 seen.add(url)
-                out.append(ImageSource(getattr(media, "url", None) or "link preview", (url,), PREVIEW_RETRIES))
+                name = getattr(media, "url", None) or "link preview"
+                small = rendition_url(url, getattr(media, "width", None), getattr(media, "height", None), copy_side(media))
+                out.append(ImageSource(name, tuple(u for u in (small, url) if u), PREVIEW_RETRIES, key=name,
+                                       posted=False))
     return out
 
 
+def carried_files(message: discord.Message) -> list:
+    """Files on a message, and on the message it forwards."""
+    files = list(message.attachments)
+    for snapshot in getattr(message, "message_snapshots", None) or ():
+        files += snapshot.attachments
+    return files
+
+
 def image_sources(message: discord.Message) -> list[ImageSource]:
-    """Images on a message, including forwarded messages and link previews."""
-    attachments = list(message.attachments)
+    """Images on a message, including forwarded messages, link previews and the posters of videos."""
     embeds = list(message.embeds)
     for snapshot in getattr(message, "message_snapshots", None) or ():
-        attachments += snapshot.attachments
         embeds += snapshot.embeds
-    found = [s for s in map(attachment_source, attachments) if s] + embed_sources(embeds)
+    found = [s for s in map(attachment_source, carried_files(message)) if s] + embed_sources(embeds)
     return found[:MAX_IMAGES_PER_MESSAGE]
-
-
-def _analyse(data: bytes, aspects: tuple[float, ...]) -> tuple[scanner.Fingerprint, bool]:
-    img = scanner.load_image(data)
-    return scanner.fingerprint(img, aspects), scanner.is_informative(img)
 
 
 def _ext(data: bytes) -> str:
@@ -229,9 +284,30 @@ class DownloadError(Exception):
 @dataclass
 class Scan:
     source: ImageSource
-    fp: scanner.Fingerprint
+    reading: scanner.Reading
     data: bytes
-    informative: bool
+
+
+@dataclass
+class Verdict:
+    """What a post is caught for."""
+    rule: str
+    detail: str
+    scans: list[Scan]
+    also_delete: list[discord.PartialMessage] | tuple = ()
+
+
+def hidden_how(message: discord.Message, scans: list[Scan], added: list) -> str | None:
+    """How a post hides a picture from scanners, or None."""
+    if added and not opens_thread(message):
+        late = snowflake_time(added[0].id) - snowflake_time(message.id)
+        return (f"{len(added)} file(s) added by editing the post {late:.0f} seconds after it was sent. "
+                "Discord's apps can't do that here, so a script did")
+    for scan in scans:
+        if scan.source.posted and scan.reading.cover is not None:
+            return (f"{discord.utils.escape_markdown(scan.source.name[:80])} opens on a cover shown for "
+                    f"{scan.reading.cover:.2g} seconds, then holds a different picture")
+    return None
 
 
 @dataclass
@@ -270,7 +346,8 @@ def dm_text(guild_name: str, rule: str, action: str, channel_name: str, timeout_
     why = {
         "trap": f"Your account posted in #{channel_name}, a channel that exists only to catch spam bots.",
         "image": "Your account posted an image from a known scam.",
-        "blast": "Your account posted the same message in several channels within seconds.",
+        "hidden": "Your account posted a picture disguised to get past moderation, which scripts on stolen accounts do.",
+        "blast": "Your account posted across several channels faster than a person does.",
     }[rule]
     lines = [head, why, "",
              "If you didn't post it, someone else has access to your account. Change your password, "
@@ -384,7 +461,7 @@ class ScamGuard(discord.Client):
         await self.run_cleanups()
         # The tracker holds Discord's times, so it's trimmed by the wall clock, with a minute of slack
         # in case this machine's clock and Discord's disagree.
-        self.blasts.prune(wall, self.settings.blast_seconds + 60)
+        self.blasts.prune(wall, max(self.settings.blast_seconds, rules.SLOW_SECONDS) + 60)
         self.recent.prune(now)
         self.condemned = {k: t for k, t in self.condemned.items() if t > now}
         self.minutes += 1
@@ -543,7 +620,7 @@ class ScamGuard(discord.Client):
             out.append("I have **Administrator**. I don't need it: remove it so a leaked token can do less damage.")
         needed = {"view_channel": "View Channels", "send_messages": "Send Messages",
                   "read_message_history": "Read Message History", "manage_messages": "Manage Messages"}
-        for act in {s.image_action, s.honeypot_action, s.blast_action}:
+        for act in {s.image_action, s.honeypot_action, s.hidden_action, s.blast_action}:
             if act in ("softban", "ban"):
                 needed["ban_members"] = "Ban Members"
             elif act == "kick":
@@ -643,22 +720,22 @@ class ScamGuard(discord.Client):
                             await self.inspect(msg, [], member=member)
                 except discord.HTTPException as exc:
                     log.warning("Catch-up in %s failed (HTTP %s)", where(channel), exc.status)
-            images, matched = await self.catch_up_images(guild, start)
-            log.info("Catch-up for the gap since %s: %d trap post(s), %d image post(s) checked, %d known scam(s)",
-                     after.strftime("%Y-%m-%d %H:%M:%S UTC"), traps, images, matched)
+            images, caught = await self.catch_up_images(guild, start)
+            log.info("Catch-up for the gap since %s: %d trap post(s), %d image post(s) checked, %d caught",
+                     after.strftime("%Y-%m-%d %H:%M:%S UTC"), traps, images, caught)
 
     async def catch_up_images(self, guild: discord.Guild, start: float) -> tuple[int, int]:
-        """Images posted while ScamGuard was offline, found through Discord's message search, checked
-        against the known scam images. Link previews and forwards count too: search's image filter
-        returns both. Trap channels were read back already, so they're skipped here. Returns how
-        many image posts the search found and how many held a known scam."""
+        """Images posted while ScamGuard was offline, found through Discord's message search and judged
+        like live posts. Link previews and forwards count too: search's image filter returns both.
+        Trap channels were read back already, so they're skipped here. Returns how many image posts
+        the search found and how many were caught."""
         try:
             found = await self.search_messages(guild, [("has", "image"), ("author_type", "user")], start,
                                                CATCHUP_MAX)
         except discord.HTTPException as exc:
             log.warning("Catch-up: the image search failed (HTTP %s)", exc.status)
             return 0, 0
-        matched = 0
+        caught = 0
         for data in found:
             channel = guild.get_channel_or_thread(int(data["channel_id"]))
             if channel is None or self.in_trap(channel) or self.ignored(channel):
@@ -666,21 +743,23 @@ class ScamGuard(discord.Client):
             msg = self._connection.create_message(channel=channel, data=data)
             if msg.webhook_id or msg.author.bot or msg.type not in ACTIONABLE:
                 continue
-            hit = self.known_image(await self.scan_sources(image_sources(msg),
-                                                           f" from {who(msg.author)} in {where(channel)}"))
-            if hit is None:
+            verdict = await self.judge(msg, msg.author.id, image_sources(msg), added=added_files(None, msg))
+            if verdict is None:
                 continue
-            matched += 1
-            log.info("Catch-up: %s posted a known scam image in %s while ScamGuard was offline",
-                     who(msg.author), where(channel))
+            log.info("Catch-up: %s was caught in %s (%s) for a post made while ScamGuard was offline",
+                     who(msg.author), where(channel), RULE_NAMES[verdict.rule])
             try:
                 member = await self.resolve_member(guild, msg.author.id)
             except discord.HTTPException as exc:
                 log.warning("Catch-up: couldn't look up %s (HTTP %s), so their post in %s was left alone",
                             who(msg.author), exc.status, where(channel))
                 continue
-            await self.enforce(msg, member or msg.author, "image", hit[1], [hit[0]], present=member is not None)
-        return len(found), matched
+            if member is not None and verdict.rule == "blast" and self.is_staff(member):
+                continue
+            caught += 1
+            await self.enforce(msg, member or msg.author, verdict.rule, verdict.detail, verdict.scans,
+                               verdict.also_delete, present=member is not None)
+        return len(found), caught
 
     # ------------------------------------------------------------- detection
     def in_trap(self, channel) -> bool:
@@ -720,21 +799,32 @@ class ScamGuard(discord.Client):
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent) -> None:
         # Discord adds a link's preview to a message in an update a moment after it's sent, and an
-        # edit that adds a link gets its preview the same way. The raw event fires for every update,
-        # including those to messages that have left discord.py's 1,000-message cache, which the
-        # plain on_message_edit event skips.
+        # edit that adds a link gets its preview the same way. Scripts post a harmless word and edit
+        # the scam in seconds later. The raw event fires for every update, including those to messages
+        # that have left discord.py's 1,000-message cache, which plain on_message_edit skips.
         after, before = payload.message, payload.cached_message
         if (after.guild is None or not self.allowed(after.guild.id) or after.author.bot or after.webhook_id
-                or not isinstance(after.author, discord.Member)):
+                or after.type not in ACTIONABLE):
+            return
+        if self.condemned.get((after.guild.id, after.author.id), 0) > time.monotonic() and not self.settings.dry_run:
+            await self.delete([after])
+            log.info("Deleted a post by %s in %s, edited just after they were removed", who(after.author),
+                     where(after.channel))
             return
         sources = image_sources(after)
         if before is not None:  # only the images this update added. Without the old version, all of them.
-            seen = {url for s in image_sources(before) for url in s.urls}
-            sources = [s for s in sources if not seen.intersection(s.urls)]
+            had = {s.key for s in image_sources(before)}
+            sources = [s for s in sources if s.key not in had]
         # Harmless posts edited into the same scam across channels count like the scam posted there.
-        changed = text_edited(before, after)
-        if sources or changed:
-            await self.inspect(after, sources, edited=True, text_changed=changed)
+        added, changed = added_files(before, after), text_edited(before, after)
+        if not (sources or added or changed):
+            return
+        known = (after.author, getattr(before, "author", None))
+        member = next((a for a in known if isinstance(a, discord.Member)), None)
+        if member is None:  # the update came without the poster's member record
+            member = await self.resolve_member(after.guild, after.author.id)
+        if member is not None:
+            await self.inspect(after, sources, member=member, edited=True, text_changed=changed, added=added)
 
     def staff_role(self, role: discord.Role) -> bool:
         return role.id in self.settings.exempt_role_ids or any(getattr(role.permissions, p) for p in STAFF_PERMS)
@@ -747,17 +837,16 @@ class ScamGuard(discord.Client):
 
     async def inspect(self, message: discord.Message, sources: list[ImageSource], *,
                       member: discord.Member | None = None, edited: bool = False,
-                      text_changed: bool = False) -> None:
+                      text_changed: bool = False, added: list = ()) -> None:
         """Run the rules on a post. An update (edited=True) skips the trap rule, which a post meets
-        when it's made, and meets the cross-channel rule only when its author changed the text."""
-        guild, s = message.guild, self.settings
+        when it's made, and is judged on what it put into the post: text, pictures, files."""
         member = member or message.author  # type: ignore[assignment]
         if self.ignored(message.channel):
             return
         staff = self.is_staff(member)
         if not edited and self.in_trap(message.channel):
             channel = message.channel
-            in_thread = channel.id not in s.honeypot_channel_ids  # a thread under a trap channel
+            in_thread = channel.id not in self.settings.honeypot_channel_ids  # a thread under a trap channel
             if staff:
                 log.info("Staff member %s posted in trap channel %s; ignored", who(member), where(channel))
             elif in_thread and getattr(channel, "owner_id", None) != member.id:
@@ -765,44 +854,67 @@ class ScamGuard(discord.Client):
             else:
                 await self.enforce(message, member, "trap", f"posted in {channel.mention}, a trap channel", [])
             return
+        verdict = await self.judge(message, member.id, sources, edited=edited, text_changed=text_changed,
+                                   added=added, blast=not staff)
+        if verdict:
+            await self.enforce(message, member, verdict.rule, verdict.detail, verdict.scans, verdict.also_delete)
 
-        check_blast = (not edited or text_changed) and not staff and s.blast_channels >= 2
-        text = rules.normalize_text(message.content) if check_blast else ""
-        if not sources and not (check_blast and rules.meaningful_text(text)):
-            return
-        context = f" from {who(member)} in {where(message.channel)}"
-        scans = await self.scan_sources(sources, context)
+    async def judge(self, message: discord.Message, user_id: int, sources: list[ImageSource], *,
+                    edited: bool = False, text_changed: bool = False, added: list = (),
+                    blast: bool = True) -> Verdict | None:
+        """Check a post's pictures, then how it was posted. The first rule that fits wins."""
+        guild, s = message.guild, self.settings
+        context = f" from {who(message.author)} in {where(message.channel)}"
+        if added and not opens_thread(message):
+            try:
+                scans = await asyncio.wait_for(self.scan_sources(sources, context), ADDED_SCAN_TIMEOUT)
+            except TimeoutError:
+                scans = []
+        else:
+            scans = await self.scan_sources(sources, context)
         hit = self.known_image(scans)
         if hit:
-            await self.enforce(message, member, "image", hit[1], [hit[0]])
-            return
+            return Verdict("image", hit[1], [hit[0]])
+        trick = hidden_how(message, scans, added)
+        if trick:
+            return Verdict("hidden", trick, scans)
         for scan in scans:
-            near = self.store.nearest(scan.fp)
+            near = self.store.nearest_in(scan.reading)
             if near and near[1] <= s.match_threshold + NEAR_MISS_MARGIN:
                 log.info("Near miss%s: %r scored %d against fingerprint %s %r (threshold %d)", context,
                          scan.source.name[:80], near[1], near[0].id, near[0].label[:60], s.match_threshold)
-        if check_blast:
-            # Discord's time for the post or the edit, so a burst of events delivered late (after a
-            # reconnect, say) is judged by when they happened, not by when they arrived.
-            stamp = getattr(message, "edited_at", None) if edited else None
-            at = stamp.timestamp() if stamp else snowflake_time(message.id)
-            post = rules.Post(at, message.channel.id, message.id, text, tuple(scan.fp.full for scan in scans))
-            same = self.blasts.record((guild.id, member.id), post, s.blast_channels, s.blast_seconds)
-            if same:
-                channels = len({p.channel_id for p in same})
-                earlier = [self.partial(guild, p.channel_id, p.message_id) for p in same if p.message_id != message.id]
-                await self.enforce(message, member, "blast",
-                                   f"the same post in {channels} channels within {s.blast_seconds}s",
-                                   scans, [m for m in earlier if m])
+        if not blast or s.blast_channels < 2:
+            return None
+        # Discord's time for the post or the edit, so a burst of events delivered late (after a
+        # reconnect, say) is judged by when they happened, not by when they arrived.
+        at, files = snowflake_time(message.id), carried_files(message)
+        if edited:
+            stamp, files = getattr(message, "edited_at", None), list(added)
+            at = stamp.timestamp() if stamp else max((snowflake_time(a.id) for a in files), default=at)
+        post = rules.Post(
+            at, message.channel.id, message.id,
+            rules.normalize_text(message.content) if text_changed or not edited else "",
+            tuple(p.fp.full for scan in scans if scan.source.posted for p in scan.reading.worth_learning()),
+            file_keys(files),
+            getattr(message.channel, "parent_id", None) or message.channel.id, edited)
+        found = self.blasts.record((guild.id, user_id), post, s.blast_channels, s.blast_seconds)
+        if found is None:
+            return None
+        earlier = {p.message_id: p.channel_id for p in found.posts if p.message_id != message.id}
+        partials = [self.partial(guild, channel_id, message_id) for message_id, channel_id in earlier.items()]
+        return Verdict("blast", found.why, scans, [m for m in partials if m])
 
     def known_image(self, scans: list[Scan]) -> tuple[Scan, str] | None:
-        """The first image that matches a stored fingerprint, with the reason its report gives."""
+        """The first file showing a picture that matches a stored fingerprint, with the reason its
+        report gives."""
         for scan in scans:
-            hit = self.store.match(scan.fp, self.settings.match_threshold)
-            if hit:
+            hit = self.store.nearest_in(scan.reading)
+            if hit and hit[1] <= self.settings.match_threshold:
                 ref, dist = hit
                 label = discord.utils.escape_markdown(ref.label or ref.id)  # labels can hold uploader filenames
-                return scan, f"{label} (distance {dist}/{scanner.HASH_BITS})"
+                cover = scan.reading.cover
+                behind = f", behind a cover shown for {cover:.2g} seconds" if cover is not None else ""
+                return scan, f"{label} (distance {dist}/{scanner.HASH_BITS}{behind})"
         return None
 
     async def bait_thread(self, message: discord.Message, member: discord.Member) -> None:
@@ -875,7 +987,7 @@ class ScamGuard(discord.Client):
             async with self.scan_slots:
                 try:
                     data = await asyncio.wait_for(self.download(source), SCAN_TIMEOUT)
-                    fp, informative = await asyncio.wait_for(asyncio.to_thread(_analyse, data, aspects), SCAN_TIMEOUT)
+                    reading = await asyncio.wait_for(asyncio.to_thread(scanner.read_image, data, aspects), SCAN_TIMEOUT)
                 except DownloadError as exc:
                     if exc.retry and attempt < len(source.retries):
                         log.info("Image %r%s failed (%s), trying again in %gs", name, context, exc,
@@ -891,7 +1003,7 @@ class ScamGuard(discord.Client):
                     return None
             if attempt:
                 log.info("Image %r%s downloaded on try %d", name, context, attempt + 1)
-            return Scan(source, fp, data, informative)
+            return Scan(source, reading, data)
         return None
 
     async def download(self, source: ImageSource) -> bytes:
@@ -907,10 +1019,13 @@ class ScamGuard(discord.Client):
         raise error
 
     async def fetch(self, url: str) -> bytes:
-        if not is_discord_media(url) or self.web is None:
+        # Sent exactly as Discord wrote it. Left to itself the library tidies percent-encoding, which
+        # breaks the signature on a link preview: every preview with a query string answered 401.
+        target = URL(url, encoded=True)
+        if not is_discord_media(url) or target.host != urlsplit(url).hostname or self.web is None:
             raise DownloadError("refusing non-Discord URL")
         try:
-            async with self.web.get(url, allow_redirects=False) as resp:
+            async with self.web.get(target, allow_redirects=False) as resp:
                 if resp.status != 200:
                     raise DownloadError(f"HTTP {resp.status}", retry=True)
                 if (resp.content_length or 0) > MAX_DOWNLOAD_BYTES:
@@ -1303,8 +1418,8 @@ class ScamGuard(discord.Client):
 
     def brake_engaged(self) -> str:
         s = self.settings
-        return (f"🛑 **Safety brake engaged**: {s.brake_limit} image or cross-channel removals within "
-                f"{s.brake_minutes} min. Until someone runs `/scamguard resume` those rules only delete. "
+        return (f"🛑 **Safety brake engaged**: {s.brake_limit} removals outside the trap channels within "
+                f"{s.brake_minutes} min. Until someone runs `/scamguard resume` the other rules only delete. "
                 "Trap channels keep working. If these were false positives, `/scamguard remove` the "
                 "culprit fingerprint.")
 
@@ -1544,7 +1659,7 @@ class UntimeoutButton(discord.ui.DynamicItem[discord.ui.Button], template=r"sg:u
 
 
 class ApplyButton(discord.ui.DynamicItem[discord.ui.Button],
-                  template=r"sg:apply:(?P<rule>trap|image|blast)(?::(?P<action>delete|timeout|kick|softban|ban))?"
+                  template=r"sg:apply:(?P<rule>trap|image|hidden|blast)(?::(?P<action>delete|timeout|kick|softban|ban))?"
                            r":(?P<uid>\d+):(?P<cid>\d+):(?P<mid>\d+)"):
     """Dry-run review: a moderator confirms the catch and ScamGuard acts on it. The button's ID holds
     everything it needs, including the action its report named, so it works after a restart."""
@@ -1671,16 +1786,19 @@ async def learn_from(interaction: discord.Interaction, message: discord.Message)
     origin = interaction.guild.get_channel_or_thread(origin_id) if interaction.guild else None
     where_from = f" from #{origin.name}" if origin is not None else ""
     for scan in scans:
-        if not scan.informative:
+        pictures = scan.reading.worth_learning()  # an animation can hold several
+        if not pictures:
             blank += 1
-            continue
-        ref = scanner.Reference(hash=scan.fp.full, kind="full", label=f"{scan.source.name[:80]}{where_from}",
-                                added_by=f"{interaction.user} ({interaction.user.id})", added_at=stamp)
-        try:
-            (added if bot.store.add(ref) else known).append(ref.id)
-        except (ValueError, OSError) as exc:
-            log.error("Couldn't save fingerprint: %s", exc)
-            return f"Saving failed: {exc}", False
+        for n, picture in enumerate(pictures, 1):
+            part = f", picture {n}" if len(pictures) > 1 else ""
+            ref = scanner.Reference(hash=picture.fp.full, kind="full",
+                                    label=f"{scan.source.name[:80]}{part}{where_from}",
+                                    added_by=f"{interaction.user} ({interaction.user.id})", added_at=stamp)
+            try:
+                (added if bot.store.add(ref) else known).append(ref.id)
+            except (ValueError, OSError) as exc:
+                log.error("Couldn't save fingerprint: %s", exc)
+                return f"Saving failed: {exc}", False
     reply = []
     if added:
         reply.append(f"Added {len(added)} fingerprint(s): " + ", ".join(f"`{i}`" for i in added)
@@ -1722,14 +1840,16 @@ async def check_scam_image(interaction: discord.Interaction, message: discord.Me
     threshold = bot.settings.match_threshold
     lines = []
     for scan in scans:
-        near = bot.store.nearest(scan.fp)
+        near = bot.store.nearest_in(scan.reading)
         name = discord.utils.escape_markdown(scan.source.name[:60])
+        cover = scan.reading.cover
+        note = f" (hidden behind a cover shown for {cover:.2g} seconds)" if cover is not None else ""
         if near is None:
-            lines.append(f"**{name}**: no fingerprints stored yet.")
+            lines.append(f"**{name}**{note}: no fingerprints stored yet.")
             continue
         ref, dist = near
         verdict = "✅ **MATCH**" if dist <= threshold else "no match"
-        lines.append(f"**{name}**: {verdict}. Closest is `{ref.id}` ({discord.utils.escape_markdown(ref.label[:60])}) "
+        lines.append(f"**{name}**{note}: {verdict}. Closest is `{ref.id}` ({discord.utils.escape_markdown(ref.label[:60])}) "
                      f"at {dist}/{scanner.HASH_BITS}; the threshold is {threshold}.")
     lines.append("-# Copies of the same image score 0-20. Unrelated images scored 92 or more on this server.")
     await interaction.followup.send("\n".join(lines)[:1990], ephemeral=True)
@@ -1749,9 +1869,10 @@ async def status_cmd(interaction: discord.Interaction) -> None:
     s, refs, st = bot.settings, bot.store.refs, bot.state
     full = sum(r.kind == "full" for r in refs)
     brake = ("🛑 ON: run `/scamguard resume` after reviewing" if bot.is_braked(interaction.guild_id)
-             else f"off (engages at {s.brake_limit} image or cross-channel removals within {s.brake_minutes} min)")
-    blast = (f"same post in {s.blast_channels}+ channels within {s.blast_seconds}s → `{s.blast_action}`"
-             if s.blast_channels >= 2 else "off")
+             else f"off (engages at {s.brake_limit} removals outside the traps within {s.brake_minutes} min)")
+    blast = (f"same picture, file or link in {s.blast_channels}+ channels within {duration(s.blast_seconds)} or "
+             f"{s.blast_channels + 1}+ within {duration(rules.SLOW_SECONDS)}, same text within "
+             f"{duration(min(s.blast_seconds, rules.TEXT_SECONDS))} → `{s.blast_action}`" if s.blast_channels >= 2 else "off")
     caught = ", ".join(f"{RULE_NAMES[r]} {st.totals.get(r, 0)} ({st.count_since(7 * 86400, r)} this week)"
                        for r in rules.RULES)
     lines = [
@@ -1760,6 +1881,7 @@ async def status_cmd(interaction: discord.Interaction) -> None:
         + (", ".join(f"<#{c}>" for c in s.honeypot_channel_ids) or "none"),
         f"Known images → `{s.image_action}`: {len(refs)} fingerprint(s) ({full} from real files), "
         f"threshold {s.match_threshold}/{scanner.HASH_BITS}",
+        f"Hidden pictures (added by an edit, or behind a cover frame) → `{s.hidden_action}`",
         f"Cross-channel: {blast}",
         f"Timeout {s.timeout_hours}h · ban purge {s.purge_hours}h · DM members {'on' if s.dm_members else 'off'}"
         + f" · rejoin link {bot.rejoin_link(interaction.guild) or 'none'}",
@@ -1789,7 +1911,8 @@ async def status_cmd(interaction: discord.Interaction) -> None:
 ACTION_CHOICES = [app_commands.Choice(name=a, value=a) for a in rules.ACTIONS]
 SETTING_LABELS = {
     "dry_run": "Mode", "log_channel_id": "Log channel", "honeypot_action": "Trap channel action",
-    "image_action": "Known image action", "blast_action": "Cross-channel action",
+    "image_action": "Known image action", "hidden_action": "Hidden picture action",
+    "blast_action": "Cross-channel action",
     "blast_channels": "Cross-channel rule", "blast_seconds": "Cross-channel window", "timeout_hours": "Timeout",
     "purge_hours": "Ban purge", "match_threshold": "Match threshold", "dm_members": "DM members",
     "rejoin_invite": "Rejoin link", "alert_role_id": "Alert role", "brake_limit": "Safety brake limit",
@@ -1824,29 +1947,32 @@ def show_setting(name: str, value) -> str:
     log_channel="Private, mods-only channel for reports and evidence",
     honeypot_action="What happens to someone who posts in a trap channel",
     image_action="What happens to someone who posts a known scam image",
+    hidden_action="What happens to someone who hides a picture: adds it by editing, or behind a cover frame",
     blast_action="What happens to someone who posts the same thing across channels",
     blast_channels="Distinct channels that count as a blast (0 turns the rule off)",
-    blast_seconds="Window for a blast, in seconds",
+    blast_seconds="Window for the same picture or file across channels, in seconds (plain text: 12 at most)",
     timeout_hours="Length of a timeout",
     purge_hours="Hours of messages deleted on a ban or softban",
     match_threshold="Fingerprint bits (of 256) allowed to differ for a match",
     dm_members="DM members before acting on them, with account-recovery steps",
     rejoin_invite="Invite in the DM after a softban or kick: a discord.gg link, none, or auto (the vanity link)",
     alert_role="Role pinged when the safety brake engages (pick @everyone to turn off)",
-    brake_limit="Image or cross-channel removals that engage the safety brake",
+    brake_limit="Removals outside the trap channels that engage the safety brake",
     brake_minutes="Window for the safety brake, in minutes",
 )
 @app_commands.choices(mode=[app_commands.Choice(name="dry run", value="dry"), app_commands.Choice(name="live", value="live")],
-                      honeypot_action=ACTION_CHOICES, image_action=ACTION_CHOICES, blast_action=ACTION_CHOICES)
+                      honeypot_action=ACTION_CHOICES, image_action=ACTION_CHOICES, hidden_action=ACTION_CHOICES,
+                      blast_action=ACTION_CHOICES)
 async def config_cmd(
     interaction: discord.Interaction,
     mode: app_commands.Choice[str] | None = None,
     log_channel: discord.TextChannel | None = None,
     honeypot_action: app_commands.Choice[str] | None = None,
     image_action: app_commands.Choice[str] | None = None,
+    hidden_action: app_commands.Choice[str] | None = None,
     blast_action: app_commands.Choice[str] | None = None,
     blast_channels: app_commands.Range[int, 0, 10] | None = None,
-    blast_seconds: app_commands.Range[int, 2, 120] | None = None,
+    blast_seconds: app_commands.Range[int, 2, 3600] | None = None,
     timeout_hours: app_commands.Range[int, 1, 672] | None = None,
     purge_hours: app_commands.Range[int, 0, 168] | None = None,
     match_threshold: app_commands.Range[int, 0, 80] | None = None,
@@ -1865,7 +1991,7 @@ async def config_cmd(
     if log_channel is not None:
         changes["log_channel_id"] = log_channel.id
     for name, choice in (("honeypot_action", honeypot_action), ("image_action", image_action),
-                         ("blast_action", blast_action)):
+                         ("hidden_action", hidden_action), ("blast_action", blast_action)):
         if choice is not None:
             changes[name] = choice.value
     for name, value in (("blast_channels", blast_channels), ("blast_seconds", blast_seconds),
@@ -2135,7 +2261,12 @@ OUR_COMMAND_NAMES = frozenset(c.name for c in OUR_COMMANDS)
 def load_settings(folder: Path) -> rules.Settings:
     path = folder / "settings.json"
     if path.exists():
-        return rules.Settings.load(path)
+        settings = rules.Settings.load(path)
+        if settings.to_json() != json.loads(path.read_text(encoding="utf-8")):
+            settings.save(path)
+            log.info("Settings brought up to this version: cross-channel window %s, hidden pictures %s",
+                     duration(settings.blast_seconds), settings.hidden_action)
+        return settings
     settings = rules.Settings()
     settings.save(path)
     log.info("First run: saved default settings to %s", path)

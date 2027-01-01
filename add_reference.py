@@ -71,23 +71,25 @@ def main(argv: list[str] | None = None) -> None:
 
     for name, data, aspect in jobs:
         try:
-            img = scanner.load_image(data)
+            pictures = scanner.read_image(data).worth_learning()  # an animation can hold several
         except scanner.ImageRejected as exc:
             print(f"skip   {name}: {exc}")
             continue
-        if not scanner.is_informative(img):
+        if not pictures:
             print(f"skip   {name}: near-blank image, too little detail to fingerprint safely")
             continue
-        ref = scanner.Reference(
-            hash=scanner.phash(img),
-            kind="crop" if aspect else "full",
-            aspect=aspect,
-            label=f"{args.label} ({name})" if args.label else name,
-            added_by="add_reference.py",
-            added_at=stamp,
-        )
-        status = "added " if store.add(ref) else "exists"
-        print(f"{status} {ref.id}  {ref.kind:4}  {ref.label}")
+        for n, picture in enumerate(pictures, 1):
+            part = f"{name}, picture {n}" if len(pictures) > 1 else name
+            ref = scanner.Reference(
+                hash=picture.fp.full,
+                kind="crop" if aspect else "full",
+                aspect=aspect,
+                label=f"{args.label} ({part})" if args.label else part,
+                added_by="add_reference.py",
+                added_at=stamp,
+            )
+            status = "added " if store.add(ref) else "exists"
+            print(f"{status} {ref.id}  {ref.kind:4}  {ref.label}")
     print(f"{len(store.refs)} fingerprint(s) in {store.path}")
 
 

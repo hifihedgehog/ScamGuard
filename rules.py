@@ -17,9 +17,14 @@ from pathlib import Path
 import scanner
 
 ACTIONS = ("delete", "timeout", "kick", "softban", "ban")
-RULES = ("trap", "image", "blast")
-SAME_IMAGE_BITS = 16  # two images this close are the same picture (copies measured 0-14 apart)
+RULES = ("trap", "image", "hidden", "blast")
 MIN_TEXT = 12         # shorter text-only posts ("hi", "thanks") never count as a blast
+
+# Windows for the cross-channel rule. Measured on 60 days of one busy server, 120,300 messages from
+# 1,840 members: nobody came within these limits. The fastest honest member took 309 seconds to post one
+# photo in 3 channels, and 15 seconds to paste one question in 3. Nobody posted a file in 4 channels.
+TEXT_SECONDS = 12     # for plain text, which people do paste into a few channels
+SLOW_SECONDS = 3600   # one channel more than the setting, with the same picture, file or link, in an hour
 
 
 # ------------------------------------------------------------- file helpers
@@ -65,51 +70,83 @@ class Post:
     channel_id: int
     message_id: int
     text: str
-    hashes: tuple[int, ...]
+    hashes: tuple[int, ...]                       # fingerprints of the pictures, blank ones left out
+    files: tuple[tuple[int, int, int], ...] = ()  # size in bytes, width and height of each attached file
+    place: int = 0      # the channel, or a thread's parent channel
+    edit: bool = False  # what an edit put into a message that was already posted
 
     def comparable(self) -> bool:
-        return bool(self.hashes) or meaningful_text(self.text)
+        return bool(self.hashes or self.files) or meaningful_text(self.text)
 
 
-def same_post(a: Post, b: Post) -> bool:
-    """Same picture (any image pair within SAME_IMAGE_BITS), or the same meaningful text."""
-    if any(scanner.distance(x, y) <= SAME_IMAGE_BITS for x in a.hashes for y in b.hashes):
-        return True
-    return a.text == b.text and meaningful_text(a.text)
+def same_post(a: Post, b: Post) -> str | None:
+    """What two posts share: a picture (any pair within SAME_IMAGE_BITS), a file (same size and
+    dimensions), or the same meaningful text, with or without a link in it. None if nothing."""
+    if any(scanner.distance(x, y) <= scanner.SAME_IMAGE_BITS for x in a.hashes for y in b.hashes):
+        return "picture"
+    if set(a.files) & set(b.files):
+        return "file"
+    if a.text == b.text and meaningful_text(a.text):
+        return "link" if _LINK.search(a.text) else "text"
+    return None
+
+
+@dataclass(frozen=True)
+class Blast:
+    posts: list[Post]
+    why: str
 
 
 class BlastTracker:
-    """Each member's recent posts. Fires when one post lands in enough distinct
-    channels inside the window, then forgets those posts so a blast fires once."""
+    """Each member's posts from the last hour. Fires when one post lands in enough distinct
+    channels fast enough, then forgets those posts so a blast fires once."""
 
     PER_MEMBER = 50
 
     def __init__(self) -> None:
         self.posts: dict[tuple[int, int], deque[Post]] = {}
 
-    def record(self, key: tuple[int, int], post: Post, channels: int, seconds: float) -> list[Post] | None:
-        """Add a post and return the posts that make a blast with it, if any: the same post in
-        `channels` distinct channels within `seconds` of it. A post with the message ID of one
-        already held is an edit, and replaces it. `at` is Discord's time for the post or edit,
-        so posts that reach the bot in a burst, as missed events do after a reconnect, are
-        judged by when they were made."""
+    def record(self, key: tuple[int, int], post: Post, channels: int, seconds: float) -> Blast | None:
+        """Add a post and return the blast it completes, if any:
+
+          the same post in `channels` channels within `seconds`, or TEXT_SECONDS for plain text
+          the same picture, file or link in one channel more, within SLOW_SECONDS
+          any files at all in `channels` channels within `seconds`, where a thread counts as its
+          parent channel: pictures that all differ are still a script at that speed
+
+        What an edit adds is a post of its own, next to the message's original version, and a later
+        edit of the same message replaces it. `at` is Discord's time for the post or edit, so posts
+        that reach the bot in a burst, as missed events do after a reconnect, are judged by when
+        they were made."""
         if channels < 2 or not post.comparable():
             return None
         held = self.posts.get(key, ())
         newest = max([post.at, *(p.at for p in held)])
-        q = deque([p for p in held if p.message_id != post.message_id and newest - p.at <= seconds],
-                  maxlen=self.PER_MEMBER)
+        q = deque([p for p in held if newest - p.at <= max(seconds, SLOW_SECONDS)
+                   and not (post.edit and p.edit and p.message_id == post.message_id)], maxlen=self.PER_MEMBER)
         q.append(post)
         self.posts[key] = q
-        same = [p for p in q if same_post(p, post) and abs(p.at - post.at) <= seconds]
-        if len({p.channel_id for p in same}) < channels:
+        ago = {id(p): abs(p.at - post.at) for p in q}
+        alike = [(p, same_post(p, post)) for p in q]
+        fast = [p for p, how in alike if how and ago[id(p)] <= (min(seconds, TEXT_SECONDS) if how == "text" else seconds)]
+        slow = [p for p, how in alike if how and how != "text" and ago[id(p)] <= SLOW_SECONDS]
+        files = [p for p in q if p.files and ago[id(p)] <= seconds] if post.files else []
+        if len({p.channel_id for p in fast}) >= channels:
+            found, what = fast, "the same post"
+        elif len({p.channel_id for p in slow}) > channels:
+            found, what = slow, "the same post"
+        elif len({p.place or p.channel_id for p in files}) >= channels:
+            found, what = files, "files"
+        else:
             return None
-        rest = [p for p in q if p not in same]
+        rest = [p for p in q if p not in found]
         if rest:
             self.posts[key] = deque(rest, maxlen=self.PER_MEMBER)
         else:
             del self.posts[key]
-        return same
+        took = max(ago[id(p)] for p in found)
+        span = f"{took:.0f} seconds" if took < 120 else f"{took / 60:.0f} minutes"
+        return Blast(found, f"{what} in {len({p.channel_id for p in found})} channels within {span}")
 
     def prune(self, now: float, seconds: float) -> None:
         for key in [k for k, q in self.posts.items() if not q or now - q[-1].at > seconds]:
@@ -173,7 +210,7 @@ INVITE_RE = re.compile(r"https://(?:discord\.gg|discord\.com/invite)/[A-Za-z0-9-
 # name -> (low, high) for whole-number settings
 LIMITS = {
     "blast_channels": (0, 10),     # 0 turns the rule off
-    "blast_seconds": (2, 120),
+    "blast_seconds": (2, 3600),
     "timeout_hours": (1, 672),     # Discord's maximum timeout is 28 days
     "purge_hours": (0, 168),       # Discord's maximum ban purge is 7 days
     "match_threshold": (0, 80),    # unrelated member images measured 92 or more
@@ -196,9 +233,10 @@ class Settings:
     manager_role_ids: list[int] = field(default_factory=list)
     image_action: str = "softban"
     honeypot_action: str = "softban"
+    hidden_action: str = "timeout"
     blast_action: str = "timeout"
     blast_channels: int = 3
-    blast_seconds: int = 10
+    blast_seconds: int = 120
     timeout_hours: int = 24
     purge_hours: int = 1
     match_threshold: int = 48
@@ -207,9 +245,10 @@ class Settings:
     alert_role_id: int = 0
     brake_limit: int = 5
     brake_minutes: int = 10
+    version: int = 2                      # of this file's defaults, so a better default can reach old files once
 
     def validate(self) -> None:
-        for name in ("image_action", "honeypot_action", "blast_action"):
+        for name in ("image_action", "honeypot_action", "hidden_action", "blast_action"):
             if getattr(self, name) not in ACTIONS:
                 raise ValueError(f"{name} must be one of: {', '.join(ACTIONS)}")
         for name, (lo, hi) in LIMITS.items():
@@ -233,7 +272,8 @@ class Settings:
             raise ValueError("rejoin_invite must be a https://discord.gg/... link, none, or empty for automatic")
 
     def action_for(self, rule: str) -> str:
-        return {"trap": self.honeypot_action, "image": self.image_action, "blast": self.blast_action}[rule]
+        return {"trap": self.honeypot_action, "image": self.image_action, "hidden": self.hidden_action,
+                "blast": self.blast_action}[rule]
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -243,7 +283,10 @@ class Settings:
         if not isinstance(data, dict):
             raise ValueError("settings file is not a JSON object")
         known = {f.name for f in fields(cls)}
-        settings = cls(**{k: v for k, v in data.items() if k in known})
+        values = {k: v for k, v in data.items() if k in known}
+        if data.get("version", 1) == 1 and values.get("blast_seconds") == 10:
+            del values["blast_seconds"]  # the default before 2.2, which a post every 5.3 seconds slipped under
+        settings = cls(**{**values, "version": cls.version})
         settings.validate()
         return settings
 
@@ -273,7 +316,7 @@ class State:
     cleanups: list[list] = field(default_factory=list)         # [guild, member, caught message, action, due unix time]
     reported: dict[str, float] = field(default_factory=dict)   # "guild:member" -> unix time they were last reported
     braked: list[int] = field(default_factory=list)            # guilds whose safety brake is engaged
-    punishments: list[list] = field(default_factory=list)      # [guild, unix time] of image and cross-channel removals
+    punishments: list[list] = field(default_factory=list)      # [guild, unix time] of removals outside the traps
 
     MAX_RECENT = 2000
     MAX_HANDLED = 500

@@ -50,6 +50,20 @@ def png_header_only(width: int, height: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"\x00" * 64)) + chunk(b"IEND", b"")
 
 
+def animation(frames, durations, fmt="WEBP", **kw) -> bytes:
+    """Frames and how long each is shown, in milliseconds. WebP is lossless, so frames stay as drawn."""
+    extra = {"lossless": True} if fmt == "WEBP" else {}
+    if fmt == "GIF":
+        frames = [f.convert("P", palette=Image.Palette.ADAPTIVE) for f in frames]
+        extra["optimize"] = False
+    return encode(frames[0], fmt, save_all=True, append_images=frames[1:], duration=durations, **extra, **kw)
+
+
+def cloak(img: Image.Image, fmt="WEBP", **kw) -> bytes:
+    """Built like the files posted on 2027-01-01: a blank frame for 20 ms, then the picture for a minute."""
+    return animation([Image.new("RGB", img.size), img.convert("RGB")], [20, 60000], fmt, **({"loop": 1} | kw))
+
+
 class DecodingSafety(unittest.TestCase):
     def test_rejects_non_image(self):
         with self.assertRaises(scanner.ImageRejected):
@@ -91,6 +105,77 @@ class DecodingSafety(unittest.TestCase):
         frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=100)
         first = scanner.phash(scanner.load_image(buf.getvalue()))
         self.assertLessEqual(scanner.distance(first, scanner.phash(scanner.load_image(encode(frames[0], "GIF")))), 4)
+
+
+class WhatAFileShows(unittest.TestCase):
+    def shows(self, reading, img, within=scanner.SAME_IMAGE_BITS):
+        """Whether one of the file's pictures is this one."""
+        want = scanner.phash(scanner.load_image(encode(img.convert("RGB"))))
+        return min(scanner.distance(want, p.fp.full) for p in reading.pictures) <= within
+
+    def test_a_picture_behind_a_blank_cover_is_read(self):
+        img = scene(31, (828, 1130))
+        for fmt, options in (("WEBP", {}), ("GIF", {}), ("PNG", {}), ("WEBP", {"loop": 0})):
+            with self.subTest(fmt=fmt, **options):
+                data = cloak(img, fmt, **options)
+                self.assertFalse(scanner.is_informative(scanner.load_image(data)))  # all a one-frame scanner sees
+                reading = scanner.read_image(data)
+                self.assertTrue(self.shows(reading, img))
+                self.assertEqual(round(reading.cover, 2), 0.02)
+                self.assertEqual(len(reading.worth_learning()), 1)  # the picture, never the blank
+
+    def test_a_cover_can_be_any_picture(self):
+        reading = scanner.read_image(animation([scene(32), scene(33)], [300, 20000], loop=0))
+        self.assertTrue(self.shows(reading, scene(33)))
+        self.assertEqual(round(reading.cover, 1), 0.3)
+
+    def test_two_short_frames_that_play_once_stop_on_the_second(self):
+        reading = scanner.read_image(animation([Image.new("RGB", (400, 300)), scene(34, (400, 300))], [20, 20], loop=1))
+        self.assertIsNotNone(reading.cover)
+
+    def test_a_picture_anywhere_in_a_long_animation_is_read(self):
+        frames = [scene(100 + i, (320, 240)) for i in range(40)]
+        frames[23] = scene(35, (320, 240))
+        reading = scanner.read_image(animation(frames, [100] * 22 + [100, 4000] + [100] * 16, loop=0))
+        self.assertTrue(self.shows(reading, frames[23]))
+        self.assertIsNone(reading.cover)  # a slideshow, not a cover
+        flash = scanner.read_image(animation([scene(36), scene(37)], [40, 5000], loop=0))  # the scam flashed first
+        self.assertTrue(self.shows(flash, scene(36)) and self.shows(flash, scene(37)))
+
+    def test_ordinary_animations_have_no_cover(self):
+        bar = []
+        for i in range(20):  # a progress bar, held at the end
+            f = scene(38, (480, 320)); ImageDraw.Draw(f).rectangle((20, 280, 20 + 22 * i, 300), fill=(0, 255, 0)); bar.append(f)
+        self.assertIsNone(scanner.read_image(animation(bar, [80] * 19 + [3000], "GIF", loop=0)).cover)
+        timelapse = [scene(39 + i, (480, 320)) for i in range(12)]  # a print growing, then the finished part
+        self.assertIsNone(scanner.read_image(animation(timelapse, [100] * 11 + [8000], loop=0)).cover)
+        self.assertIsNone(scanner.read_image(encode(scene(5))).cover)
+
+    def test_a_see_through_picture_is_read_as_members_see_it(self):
+        img = scene(41, (600, 600)).convert("L")
+        ghost = Image.merge("RGBA", [Image.new("L", img.size, 255)] * 3 + [img])  # white ink, drawn by opacity
+        self.assertFalse(scanner.is_informative(scanner.load_image(encode(ghost))))
+        on_dark = Image.composite(Image.new("L", img.size, 255), Image.new("L", img.size, 51), img)
+        self.assertTrue(self.shows(scanner.read_image(encode(ghost)), on_dark))
+        self.assertEqual(len(scanner.read_image(encode(scene(5).convert("RGBA"))).pictures), 1)  # fully opaque
+
+    def test_a_still_image_fingerprints_as_it_always_did(self):
+        for fmt in ("PNG", "JPEG", "WEBP"):
+            data = encode(scene(42), fmt)
+            self.assertEqual(scanner.read_image(data).pictures[0].fp.full, scanner.phash(scanner.load_image(data)))
+
+    def test_long_and_broken_animations_stay_within_budget(self):
+        frames = [Image.new("RGB", (64, 64), (i % 256, i * 7 % 256, i * 31 % 256)) for i in range(1700)]
+        frames[1690] = scene(43, (64, 64))  # past the frame budget, 30 seconds in
+        start = time.perf_counter()
+        reading = scanner.read_image(animation(frames, 20, loop=0))
+        self.assertLess(time.perf_counter() - start, 20)
+        self.assertLessEqual(len(reading.pictures), scanner.MAX_PICTURES)
+        data = animation([scene(44, (300, 200)), scene(45, (300, 200)), scene(46, (300, 200))], 100, "GIF")
+        self.assertTrue(self.shows(scanner.read_image(data[: len(data) * 2 // 3]), scene(44, (300, 200))))
+
+    def test_blank_files_teach_nothing(self):
+        self.assertEqual(scanner.read_image(encode(Image.new("RGB", (300, 300)))).worth_learning(), [])
 
 
 class Fingerprints(unittest.TestCase):
@@ -220,7 +305,7 @@ class Store(unittest.TestCase):
     def test_seed_file_loads_and_is_copied(self):
         store = scanner.ReferenceStore(self.path)
         store.load(seed=ROOT / "seed_references.json")
-        self.assertEqual(len(store.refs), 8)
+        self.assertEqual(len(store.refs), 12)
         self.assertTrue(all(r.kind == "full" for r in store.refs))  # hashes of the real spam files
         self.assertTrue(self.path.exists())
 

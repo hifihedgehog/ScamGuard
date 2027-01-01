@@ -68,7 +68,13 @@ class Sources(unittest.TestCase):
         src = bot.attachment_source(attachment())
         self.assertEqual(len(src.urls), 2)  # downscaled copy first, then original
         self.assertIn("format=webp", src.urls[0])
-        self.assertIsNone(bot.attachment_source(attachment(content_type="video/mp4", filename="a.mp4")))
+        self.assertIn("animated=true", src.urls[0])  # without it the proxy sends the first frame alone
+        video = bot.attachment_source(attachment(content_type="video/mp4", filename="a.mp4"))
+        self.assertEqual(len(video.urls), 1)  # the poster frame, never the video
+        self.assertNotIn("animated", video.urls[0])
+        self.assertIsNone(bot.attachment_source(attachment(content_type="audio/ogg", filename="a.ogg")))
+        moving = bot.attachment_source(attachment(content_type="image/gif", filename="a.gif", width=800, flags=32))
+        self.assertIn("width=256&height=192", moving.urls[0])
         self.assertIsNone(bot.attachment_source(attachment(content_type="text/plain", filename="a.txt",
                                                            width=None, height=None)))
         huge = bot.attachment_source(attachment(size=bot.MAX_DOWNLOAD_BYTES + 1))
@@ -85,6 +91,24 @@ class Sources(unittest.TestCase):
         self.assertEqual(len(bot.image_sources(msg)), 3)
         # Only link previews get tried again: Discord's media proxy can refuse a new one for a few seconds.
         self.assertEqual([s.retries for s in bot.image_sources(msg)], [(), (), bot.PREVIEW_RETRIES])
+
+    def test_link_previews_are_fetched_small_and_then_as_they_are(self):
+        proxy = "https://images-ext-1.discordapp.net/external/sig/%3Fx-oss%3Dimage%2Fresize%2Cw_1200/https/a.example/p.png"
+        embed = discord.Embed.from_dict({"type": "image", "thumbnail": {
+            "url": "https://a.example/p.png?x-oss=image/resize,w_1200", "proxy_url": proxy, "width": 2000, "height": 1000}})
+        src, = bot.embed_sources([embed])
+        self.assertEqual(src.urls, (proxy + "?format=webp&width=1024&height=512&animated=true", proxy))
+
+    def test_added_files(self):
+        late = (int(bot.snowflake_at(1_800_000_000)), int(bot.snowflake_at(1_800_000_060)))
+        before = SimpleNamespace(attachments=[attachment(id=1)])
+        after = SimpleNamespace(id=late[0], attachments=[attachment(id=1), attachment(id=2)])
+        self.assertEqual([a.id for a in bot.added_files(before, after)], [2])
+        self.assertEqual(bot.added_files(after, before), [])  # removing a file adds nothing
+        uncached = SimpleNamespace(id=late[0], attachments=[attachment(id=late[1])])
+        self.assertEqual(len(bot.added_files(None, uncached)), 1)  # uploaded a minute after the message
+        uncached.attachments = [attachment(id=int(bot.snowflake_at(1_800_000_005.2)))]
+        self.assertEqual(bot.added_files(None, uncached), [])  # a slow upload of many files
 
 
 class Edits(unittest.TestCase):
@@ -115,9 +139,13 @@ class Startup(unittest.TestCase):
             s = bot.load_settings(folder)
             self.assertEqual((s.guild_id, s.dry_run, s.honeypot_action, s.image_action, s.blast_action),
                              (0, True, "softban", "softban", "timeout"))
-            self.assertEqual((s.blast_channels, s.blast_seconds, s.purge_hours, s.match_threshold), (3, 10, 1, 48))
+            self.assertEqual((s.blast_channels, s.blast_seconds, s.purge_hours, s.match_threshold), (3, 120, 1, 48))
+            self.assertEqual(s.hidden_action, "timeout")
             rules.Settings(guild_id=5, dry_run=False).save(folder / "settings.json")
             self.assertEqual((bot.load_settings(folder).guild_id, bot.load_settings(folder).dry_run), (5, False))
+            (folder / "settings.json").write_text('{"guild_id": 5, "dry_run": false, "blast_seconds": 10}', encoding="utf-8")
+            self.assertEqual(bot.load_settings(folder).blast_seconds, 120)
+            self.assertIn('"version": 2', (folder / "settings.json").read_text(encoding="utf-8"))  # saved, so it happens once
 
 
 class Messages(unittest.TestCase):
@@ -131,6 +159,11 @@ class Messages(unittest.TestCase):
         self.assertIn("timed out in Example Server for 24 hours",
                       bot.dm_text("Example Server", "blast", "timeout", "x", 24, ""))
         self.assertIn("welcome back.", bot.dm_text("G", "trap", "kick", "x", 24, ""))
+        self.assertIn("disguised", bot.dm_text("G", "hidden", "timeout", "x", 24, ""))
+
+    def test_durations_read_as_words(self):
+        self.assertEqual([bot.duration(s) for s in (15, 60, 120, 90, 3600)],
+                         ["15 seconds", "1 minute", "2 minutes", "90 seconds", "1 hour"])
 
     def test_banner_text_follows_action(self):
         self.assertIn("removed from the server", bot.banner_text("softban"))
@@ -593,6 +626,7 @@ class Buttons(unittest.TestCase):
         big = 2 ** 63 - 1  # largest possible snowflake
         for item in (bot.UnbanButton(big), bot.UntimeoutButton(big), bot.ApplyButton("blast", big, big, big),
                      bot.ApplyButton("image", big, big, big, "softban"), bot.LearnButton(big, big),
+                     bot.ApplyButton("hidden", big, big, big, "softban"),
                      bot.StatsButton(12345)):
             self.assertLessEqual(len(item.custom_id), 100)
             self.assertIsNotNone(item.template.fullmatch(item.custom_id))
