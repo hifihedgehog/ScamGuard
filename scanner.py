@@ -196,6 +196,7 @@ class Reading:
     """Everything a file shows, longest on screen first."""
     pictures: list[Picture]
     cover: float | None = None  # seconds a cover hides the real picture, when the file is built that way
+    frames: int = 1  # how many were read
 
     def worth_learning(self) -> list[Picture]:
         """What to store when a moderator marks the file as a scam: each picture on screen at least
@@ -271,6 +272,7 @@ def _alike(a: list[Image.Image], b: list[Image.Image]) -> bool:
 def _read_animation(im: Image.Image, frames: int, aspects: tuple[float, ...]) -> Reading:
     budget = min(frames, MAX_FRAMES, max(2, MAX_FRAME_PIXELS // (im.width * im.height)))
     runs: list[_Scene] = []  # frames in a row that look alike
+    read = 0
     for i in range(budget):
         try:
             im.seek(i)
@@ -279,6 +281,7 @@ def _read_animation(im: Image.Image, frames: int, aspects: tuple[float, ...]) ->
             if not runs:
                 raise
             break
+        read += 1
         ms = im.info.get("duration") or 0
         shown = ms / 1000 if ms > 10 else 0.1  # browsers show a frame this short for 100 ms
         thumbs = [v.resize((32, 32), Image.Resampling.BOX) for v in views]
@@ -313,7 +316,7 @@ def _read_animation(im: Image.Image, frames: int, aspects: tuple[float, ...]) ->
             and opening[0].shown <= COVER_SECONDS and main[0].shown >= COVER_SHARE * total):
         cover = opening[0].shown
     scenes.sort(key=lambda s: -s[0].shown)
-    return Reading([p for scene in scenes for p in scene][:MAX_PICTURES], cover)
+    return Reading([p for scene in scenes for p in scene][:MAX_PICTURES], cover, read)
 
 
 # ------------------------------------------------------------ references

@@ -28,7 +28,7 @@ It was built for a 43,000-member server to replace two bots, [Honeypot](https://
 | Member uploads matched by mistake | 0 of 601, the closest 92 bits away |
 | Members' animations taken for a hidden picture | 0 of 92 |
 | Members caught by the cross-channel rule | 0 of 1,840, over 60 days and 120,300 messages |
-| Tests, on every push | 161, on Python 3.11, 3.12 and 3.13 |
+| Tests, on every push | 164, on Python 3.11, 3.12 and 3.13 |
 
 ## What it catches
 
@@ -90,7 +90,7 @@ Each step beats a common kind of bot. One that checks only new messages sees "he
 
 ScamGuard answers each of them:
 
-- It reads every frame of a GIF, WebP or PNG animation, merges the frames that look alike, and fingerprints each distinct picture. A scam matches wherever it sits in the file. Meta's [vPDQ](https://github.com/facebook/ThreatExchange/tree/main/vpdq) matches video the same way.
+- It reads every frame of a GIF, WebP or PNG animation, merges the frames that look alike, and fingerprints each distinct picture. A scam matches wherever it sits in the file. When the copy Discord serves holds one frame of a file it marks as animated, ScamGuard reads the file itself. Meta's [vPDQ](https://github.com/facebook/ThreatExchange/tree/main/vpdq) matches video the same way.
 - It draws a see-through picture over Discord's dark and light backgrounds and reads what members see. It reads the poster frame of a video.
 - A file added by an edit is enough to act on, whatever it shows. Discord's apps allow that only on the opening message of a forum post, and that message is left alone.
 - So is a still picture behind a cover frame: a file with at most three pictures that opens on one for a second or less and then holds another at least 80% of the time.
@@ -312,7 +312,7 @@ Message text and images are processed in memory and discarded. In `data/`, ScamG
 python3 -m unittest discover -s tests -v
 ```
 
-161 tests cover image decoding safety, fingerprints, animations and see-through pictures, the reference store, the cross-channel tracker, settings and the commands that change them, binding to one server, the four rules end to end, the attack of January 1, 2027 step by step, the DM order, the review button, restarts and catch-up after downtime, the safety brake under simultaneous catches, and shared-token safety.
+164 tests cover image decoding safety, fingerprints, animations and see-through pictures, the reference store, the cross-channel tracker, settings and the commands that change them, binding to one server, the four rules end to end, the attack of January 1, 2027 step by step, the DM order, the review button, restarts and catch-up after downtime, the safety brake under simultaneous catches, and shared-token safety.
 
 ## Credits
 

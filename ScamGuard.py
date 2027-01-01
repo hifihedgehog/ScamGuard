@@ -37,7 +37,7 @@ from yarl import URL
 import rules
 import scanner
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"
 log = logging.getLogger("scamguard")
 HERE = Path(__file__).resolve().parent
 SEED_FILE = HERE / "seed_references.json"
@@ -202,9 +202,14 @@ def rendition_url(proxy_url: str | None, width: int | None, height: int | None,
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
+def marked_animated(media) -> bool:
+    """Whether Discord marks a file, or the picture in a link preview, as animated."""
+    return bool(getattr(getattr(media, "flags", None), "animated", False))
+
+
 def copy_side(media) -> int:
-    """How large a copy to ask for: small for a file Discord marks as animated, which has many frames."""
-    return ANIMATION_SIDE if getattr(getattr(media, "flags", None), "animated", False) else scanner.WORK_SIZE
+    """How large a copy to ask for: small for an animation, which has many frames."""
+    return ANIMATION_SIDE if marked_animated(media) else scanner.WORK_SIZE
 
 
 @dataclass(frozen=True)
@@ -215,6 +220,7 @@ class ImageSource:
     key: str = ""                    # the same picture keeps its key when a message is edited
     posted: bool = True              # False for a link's preview. The site picks that, not the poster, and many
                                      # sites use one picture for every page, so it never counts as a repeat.
+    animated: bool = False           # Discord marks it as animated, so its copy should hold several frames
 
 
 def attachment_source(att: discord.Attachment) -> ImageSource | None:
@@ -229,7 +235,7 @@ def attachment_source(att: discord.Attachment) -> ImageSource | None:
     urls = [u for u in (rendition_url(att.proxy_url, att.width, att.height, copy_side(att)),) if u]
     if att.size <= MAX_DOWNLOAD_BYTES and is_discord_media(att.url):
         urls.append(att.url)  # fallback: the original file
-    return ImageSource(att.filename, tuple(urls), key=str(att.id)) if urls else None
+    return ImageSource(att.filename, tuple(urls), key=str(att.id), animated=marked_animated(att)) if urls else None
 
 
 def embed_sources(embeds: list[discord.Embed]) -> list[ImageSource]:
@@ -242,7 +248,7 @@ def embed_sources(embeds: list[discord.Embed]) -> list[ImageSource]:
                 name = getattr(media, "url", None) or "link preview"
                 small = rendition_url(url, getattr(media, "width", None), getattr(media, "height", None), copy_side(media))
                 out.append(ImageSource(name, tuple(u for u in (small, url) if u), PREVIEW_RETRIES, key=name,
-                                       posted=False))
+                                       posted=False, animated=marked_animated(media)))
     return out
 
 
@@ -988,6 +994,8 @@ class ScamGuard(discord.Client):
                 try:
                     data = await asyncio.wait_for(self.download(source), SCAN_TIMEOUT)
                     reading = await asyncio.wait_for(asyncio.to_thread(scanner.read_image, data, aspects), SCAN_TIMEOUT)
+                    if source.animated and reading.frames == 1:
+                        data, reading = await self.read_original(source, aspects, context) or (data, reading)
                 except DownloadError as exc:
                     if exc.retry and attempt < len(source.retries):
                         log.info("Image %r%s failed (%s), trying again in %gs", name, context, exc,
@@ -1004,6 +1012,26 @@ class ScamGuard(discord.Client):
             if attempt:
                 log.info("Image %r%s downloaded on try %d", name, context, attempt + 1)
             return Scan(source, reading, data)
+        return None
+
+    async def read_original(self, source: ImageSource, aspects: tuple[float, ...],
+                            context: str) -> tuple[bytes, scanner.Reading] | None:
+        """The file itself, for an animation whose copy from Discord holds a single frame. None when it
+        can't be read or shows nothing more than the copy did."""
+        for url in source.urls[1:]:
+            try:
+                data = await asyncio.wait_for(self.fetch(url), SCAN_TIMEOUT)
+                reading = await asyncio.wait_for(asyncio.to_thread(scanner.read_image, data, aspects), SCAN_TIMEOUT)
+            except (DownloadError, scanner.ImageRejected, TimeoutError) as exc:
+                log.info("Read only Discord's copy of %r%s, which holds one frame. The file itself: %s",
+                         source.name[:80], context, str(exc) or type(exc).__name__)
+            except Exception:  # the copy was read, and that still counts
+                log.exception("Unexpected error reading the original of %r%s", source.name[:80], context)
+            else:
+                if len(reading.pictures) > 1:
+                    log.warning("Discord's copy of %r%s left out pictures the file holds, so the file itself was read",
+                                source.name[:80], context)
+                    return data, reading
         return None
 
     async def download(self, source: ImageSource) -> bytes:

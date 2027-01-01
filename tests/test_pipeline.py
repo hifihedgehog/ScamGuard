@@ -438,6 +438,56 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         m.timeout.assert_awaited_once()
         self.assertIn("opens on a cover shown for 0.02 seconds", self.report_text(b))
 
+    def two_copies(self, b, copy, original):
+        """Discord's smaller copy of a file and the file itself, which can differ. Returns the addresses asked for."""
+        asked = []
+
+        async def fetch(url):
+            asked.append(url)
+            found = copy if "format=webp" in url else original
+            if isinstance(found, Exception):
+                raise found
+            return found
+        b.fetch = fetch
+        return asked
+
+    async def test_an_animation_discord_flattens_is_read_from_the_original(self):
+        """Discord's image code says nothing of animated PNGs, so its copy may hold the first frame alone."""
+        scam, blank = Image.open(io.BytesIO(self.scam)).convert("RGB"), Image.new("RGB", (960, 1280), "white")
+        moving = io.BytesIO()
+        blank.save(moving, "PNG", save_all=True, append_images=[scam], duration=[20, 60000], loop=1)
+        b, m = self.make(), self.member()
+        msg = self.message(m)
+        msg.attachments = [attachment(id=11, flags=32)]
+        asked = self.two_copies(b, jpeg(blank), moving.getvalue())
+        with mock.patch.object(bot.discord, "Member", FakeMember), self.assertLogs("scamguard", "WARNING") as logs:
+            await b.on_message(msg)
+        self.assertEqual(len(asked), 2)
+        m.ban.assert_awaited_once()
+        self.assertIn("behind a cover shown for 0.02 seconds", self.report_text(b))
+        self.assertIn("left out pictures the file holds", "\n".join(logs.output))
+
+    async def test_the_copy_counts_when_the_original_cant_be_read(self):
+        for broken in (bot.DownloadError("HTTP 404"), b"not a picture", RuntimeError("odd")):
+            with self.subTest(broken=broken):
+                b, m = self.make(), self.member()
+                msg = self.message(m)
+                msg.attachments = [attachment(id=11, flags=32)]
+                asked = self.two_copies(b, self.scam, broken)
+                with mock.patch.object(bot.discord, "Member", FakeMember), self.assertLogs("scamguard", "INFO"):
+                    await b.on_message(msg)
+                self.assertEqual(len(asked), 2)
+                m.ban.assert_awaited_once()
+
+    async def test_a_still_picture_is_downloaded_once(self):
+        b, m = self.make(), self.member()
+        msg = self.message(m, image=True)
+        asked = self.two_copies(b, self.innocent, self.scam)
+        with mock.patch.object(bot.discord, "Member", FakeMember):
+            await b.on_message(msg)
+        self.assertEqual(len(asked), 1)
+        m.ban.assert_not_awaited()
+
     async def test_staff_who_hide_a_picture_are_reported_not_punished(self):
         b = self.make()
         m = self.member(perms=discord.Permissions(manage_messages=True))
